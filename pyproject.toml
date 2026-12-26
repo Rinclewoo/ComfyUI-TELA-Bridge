@@ -1,0 +1,10 @@
+[project]
+name = "comfyui-tela-bridge"
+description = "ComfyUI bridge nodes for the local TELA CLI (pi-H3 / MiniMax-H3), with zero-VRAM shadow loaders, SelfLift two-stage sampling and live preview"
+version = "1.0.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Rinclewoo/ComfyUI-TELA-Bridge"
+Issues = "https://github.com/Rinclewoo/ComfyUI-TELA-Bridge/issues"
