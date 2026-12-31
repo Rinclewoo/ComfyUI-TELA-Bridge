@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-tela-bridge"
-description = "ComfyUI bridge nodes for the local TELA CLI (pi-H3 / MiniMax-H3), with zero-VRAM shadow loaders, SelfLift two-stage sampling and live preview"
-version = "1.0.0"
+description = "Self-contained ComfyUI bridge nodes for the local TELA CLI (pi-H3 / MiniMax-H3): built-in two-stage signature, zero-VRAM shadow loaders and live preview"
+version = "1.1.0"
 license = { file = "LICENSE" }
 dependencies = []
 

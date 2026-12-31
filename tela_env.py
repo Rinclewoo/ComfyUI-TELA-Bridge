@@ -3,17 +3,63 @@
 No machine-specific paths are required. Resolution order for the executable:
   1. explicit override (optional `tela_exe` input on the sampler)
   2. TELA_EXE / TELA_BIN environment variables
-  3. PATH lookup
-  4. common install directories (~/.tela/bin, D:\\TELA\\bin, /opt/tela/bin, ...)
+  3. `tela_location.txt` next to this package (written by the green-pack linker
+     bat, so TELA can live in any folder without setting env vars)
+  4. PATH lookup
+  5. common install directories (~/.tela/bin, D:\\TELA\\bin, /opt/tela/bin, ...)
 
-Model / cache / output roots follow TELA's own environment variables, falling
-back to ComfyUI's folder_paths and the user home directory.
+Model / cache / output roots follow TELA's own environment variables, then the
+TELA install root (<root>/models, <root>/cache, <root>/output) when the exe was
+found, then the user home directory.
 """
 
 import os
 import shutil
 
 EXE_NAME = "tela.exe" if os.name == "nt" else "tela"
+LOCATOR_NAME = "tela_location.txt"
+
+
+def bridge_dir():
+    """Folder that holds this bridge package (custom_nodes/ComfyUI-TELA-Bridge)."""
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def read_tela_locator():
+    """Read the TELA exe path written by the green-pack linker bat (or None).
+
+    The .bat writes with cmd's `echo`, which uses the console/OEM code page on
+    Chinese Windows (GBK), so decode the bytes tolerantly: UTF-8 first, then
+    the Windows ANSI code page, then GBK.
+    """
+    path = os.path.join(bridge_dir(), LOCATOR_NAME)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    text = None
+    for enc in ("utf-8-sig", "mbcs", "gbk", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    if text is None:
+        return None
+    for line in text.splitlines():
+        line = line.strip().strip('"\'').strip()
+        if line and not line.startswith("#"):
+            return line
+    return None
+
+
+def tela_root(exe_path):
+    """Return <root> when the exe lives in <root>/bin or <root>/bin64."""
+    d = os.path.dirname(os.path.abspath(exe_path))
+    if os.path.basename(d).lower() in ("bin", "bin64"):
+        return os.path.dirname(d)
+    return d
 
 
 def _clean(path):
@@ -44,6 +90,9 @@ def find_tela_exe(explicit=None):
     for key in ("TELA_EXE", "TELA_BIN"):
         if _clean(os.environ.get(key)):
             return _as_exe(os.environ.get(key))
+    located = _as_exe(read_tela_locator())
+    if located:
+        return located
     which = shutil.which(EXE_NAME)
     if which:
         return os.path.abspath(which)
@@ -111,11 +160,23 @@ def comfyui_input(models_dir=None):
 
 
 def tela_models():
-    return _env_dir("TELA_MODELS", os.path.join(os.path.expanduser("~"), ".tela", "models"))
+    val = _clean(os.environ.get("TELA_MODELS"))
+    if val:
+        return os.path.abspath(val)
+    exe = find_tela_exe()
+    if exe:
+        return os.path.join(tela_root(exe), "models")
+    return os.path.join(os.path.expanduser("~"), ".tela", "models")
 
 
 def tela_cache():
-    return _env_dir("TELA_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "tela"))
+    val = _clean(os.environ.get("TELA_CACHE"))
+    if val:
+        return os.path.abspath(val)
+    exe = find_tela_exe()
+    if exe:
+        return os.path.join(tela_root(exe), "cache")
+    return os.path.join(os.path.expanduser("~"), ".cache", "tela")
 
 
 def find_media_tool(name):
@@ -150,13 +211,11 @@ def find_media_tool(name):
 
 
 def tela_output(exe_path=None):
-    """TELA_OUTPUT_DIR, else <tela-root>/output when present, else ~/tela-output."""
+    """TELA_OUTPUT_DIR, else <tela-root>/output (when exe found), else ~/tela-output."""
     val = _clean(os.environ.get("TELA_OUTPUT_DIR"))
     if val:
         return os.path.abspath(val)
-    if exe_path:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(exe_path)))
-        candidate = os.path.join(root, "output")
-        if os.path.isdir(candidate):
-            return os.path.abspath(candidate)
+    exe = exe_path or find_tela_exe()
+    if exe:
+        return os.path.join(tela_root(exe), "output")
     return os.path.join(os.path.expanduser("~"), "tela-output")

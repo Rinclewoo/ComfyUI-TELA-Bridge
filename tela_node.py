@@ -76,6 +76,42 @@ ASSET_ROOTS = {
     "video": [tela_env.comfyui_input(COMFYUI_MODELS)],
 }
 
+# Mirror ComfyUI's extra_model_paths.yaml directories (e.g. E:/ComfyUI_models/models)
+# so TELA can resolve models newly downloaded to the secondary drive too.
+# ComfyUI's own folders stay first in each list to preserve existing priority.
+if folder_paths is not None:
+    try:
+        _folder_map = getattr(folder_paths, "folder_names_and_paths", {})
+        _kind_to_folders = {
+            "checkpoint": ("checkpoints",),
+            "clip": ("text_encoders", "clip"),
+            "text_encoder": ("text_encoders", "clip"),
+            "vae": ("vae",),
+            "lora": ("loras",),
+            "dwd_adapter": ("loras",),
+        }
+        for _kind, _fkeys in _kind_to_folders.items():
+            _roots = ASSET_ROOTS.get(_kind)
+            if _roots is None:
+                continue
+            for _fk in _fkeys:
+                for _p in _folder_map.get(_fk, ([], None))[0]:
+                    _ap = os.path.abspath(_p)
+                    if _ap not in _roots:
+                        _roots.append(_ap)
+        _extra_roots = []
+        for _paths, _exts in _folder_map.values():
+            for _p in _paths:
+                _ap = os.path.abspath(_p)
+                if _ap not in _extra_roots:
+                    _extra_roots.append(_ap)
+        ASSET_ROOTS["auto"] = list(dict.fromkeys(
+            ASSET_ROOTS["auto"]
+            + [_p for _p in _extra_roots if os.path.isdir(_p)]
+        ))
+    except Exception:
+        pass
+
 PASS_THROUGH_PATHS = {"", "auto", "none", "off"}
 
 
@@ -814,6 +850,8 @@ class TelaPiH3Render:
             )
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         os.makedirs(SCRATCH, exist_ok=True)
+        os.makedirs(TELA_MODELS, exist_ok=True)
+        os.makedirs(TELA_CACHE, exist_ok=True)
 
         # Decode pipeline is an explicit choice, never forced by the sampler:
         #   auto      -> DWD when the graph carries a pi-H3 DWD adapter, else Video VAE
@@ -1011,7 +1049,13 @@ class TelaPiH3Render:
             cmd += ["--preview", preview, "--preview-scale", "1.0"]
 
         stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-        out = os.path.join(OUTPUT_DIR, "tela_pih3_%s.mp4" % stamp)
+        # By default TELA's mp4 is only an intermediate file: write it into the
+        # per-run scratch dir and remove it after decoding into ComfyUI tensors,
+        # so the finished video lives only in ComfyUI/output (via SaveVideo).
+        # Set TELA_KEEP_OUTPUT=1 to restore the legacy <tela-root>/output copy.
+        keep_tela_copy = os.environ.get("TELA_KEEP_OUTPUT", "0").lower() in ("1", "true", "yes", "on")
+        out = os.path.join(OUTPUT_DIR if keep_tela_copy else work,
+                           "tela_pih3_%s.mp4" % stamp)
         cmd += ["-o", out]
 
         env = os.environ.copy()
@@ -1078,7 +1122,85 @@ class TelaPiH3Render:
                 "waveform": torch.zeros((1, 2, images_out.shape[0] * 1334), dtype=torch.float32),
                 "sample_rate": 32000,
             }
+        if not keep_tela_copy:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            out = ""
         return (images_out, audio_out, out)
+
+
+def _two_stage_fallback_upscaler():
+    """Upscaler combo for the built-in two-stage signature.
+
+    Keeps the shipped workflow's default filename selectable even before the
+    model is downloaded, plus any local latent-upscale models.
+    """
+    models = ["none", "minimax_h3_latent_upscaler_3d_fp16_V2.safetensors"]
+    seen = set(models)
+    roots = []
+    try:
+        if folder_paths is not None:
+            roots.extend(folder_paths.get_folder_paths("latent_upscale_models") or [])
+    except Exception:
+        pass
+    roots.append(os.path.join(COMFYUI_MODELS, "latent_upscale_models"))
+    for root in roots:
+        try:
+            if os.path.isdir(root):
+                for fn in sorted(os.listdir(root)):
+                    if fn.lower().endswith(".safetensors") and fn not in seen:
+                        seen.add(fn)
+                        models.append(fn)
+        except OSError:
+            pass
+    h3 = [m for m in models if "h3" in m.lower()]
+    return (models, {"default": h3[0] if h3 else "none"})
+
+
+def TWO_STAGE_FALLBACK_INPUT_TYPES():
+    """Exact widget mirror of H3SelfLiftDualStageSampler.INPUT_TYPES().
+
+    Field order must stay identical to ComfyUI-H3-SelfLift-DualStage/nodes.py,
+    because workflow widgets_values are stored positionally.
+    """
+    return {
+        "required": {
+            "low_res_model": ("MODEL",),
+            "positive": ("CONDITIONING",),
+            "negative": ("CONDITIONING",),
+            "vae": ("VAE",),
+            "latent_image": ("LATENT",),
+            "sampler": ("SAMPLER",),
+            "sigmas": ("SIGMAS",),
+            "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "control_after_generate": True}),
+            "cfg": ("FLOAT", {"default": 5.0, "min": 0.0, "max": 100.0, "step": 0.1, "round": 0.01}),
+            "transition_step": ("INT", {"default": 6, "min": 1, "max": 10000}),
+            "lowres_scale": ("FLOAT", {"default": 0.5, "min": 0.25, "max": 1.0, "step": 0.05}),
+            "rho": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            "w_min": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
+            "w_max": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+            "upscaler_model": _two_stage_fallback_upscaler(),
+        },
+        "optional": {
+            "high_res_model": ("MODEL",),
+            "highres_tiling": ("BOOLEAN", {"default": False, "label_on": "高分辨率省显存：开启", "label_off": "高分辨率省显存：关闭"}),
+            "tiling_mode": (["auto", "manual"], {"default": "auto"}),
+            "tiling_tiles": ([2, 4, 6, 8], {"default": 2}),
+            "tiling_axis": (["auto", "width", "height"], {"default": "auto"}),
+            "highres_tiling_mode": (["spatial", "global_stream", "global", "global_ram"], {"default": "spatial"}),
+            "highres_extra_steps": ("INT", {"default": 0, "min": 0, "max": 15, "step": 1}),
+            "highres_sigma_spacing": (["cosine", "linear", "exponential"], {"default": "cosine"}),
+            "highres_token_chunk": ("INT", {"default": 4096, "min": 128, "max": 16384, "step": 128}),
+            "highres_weight_cache_gb": ("FLOAT", {"default": 4.0, "min": 0.0, "max": 64.0, "step": 0.5}),
+            "hard_reset": ("BOOLEAN", {"default": True, "label_on": "on", "label_off": "off"}),
+            "aimdo_headroom_gb": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 8.0, "step": 0.25}),
+            "decode_mode": ("STRING", {"forceInput": True}),
+            "tela_exe": ("STRING", {"forceInput": True}),
+        },
+        "hidden": {"PROMPT": "PROMPT", "UNIQUE_ID": "UNIQUE_ID"},
+    }
 
 
 class TelaPiH3TwoStageSampler(TelaPiH3Render):
@@ -1093,22 +1215,12 @@ class TelaPiH3TwoStageSampler(TelaPiH3Render):
 
     @classmethod
     def INPUT_TYPES(cls):
-        import copy as _copy
-        try:
-            import nodes
-            orig = nodes.NODE_CLASS_MAPPINGS.get("H3SelfLiftDualStageSampler")
-            if orig is not None:
-                spec = _copy.deepcopy(orig.INPUT_TYPES())
-                spec.setdefault("optional", {})["decode_mode"] = ("STRING", {"forceInput": True})
-                spec["optional"]["tela_exe"] = ("STRING", {"forceInput": True})
-                # Reference sampler only declares unique_id; TELA needs the full
-                # prompt graph to resolve prompt / checkpoints / LoRA / media.
-                spec.setdefault("hidden", {})["PROMPT"] = "PROMPT"
-                spec["hidden"]["UNIQUE_ID"] = "UNIQUE_ID"
-                return spec
-        except Exception:
-            pass
-        return _copy.deepcopy(SAMPLER_INPUT_TYPES)
+        # Self-contained signature: uses the built-in mirror of
+        # H3SelfLiftDualStageSampler.INPUT_TYPES() instead of dynamically
+        # looking up an external plugin. Field order matches the frozen
+        # reference workflow positionally, so no third-party node package is
+        # required to load or run the TELA two-stage sampler.
+        return TWO_STAGE_FALLBACK_INPUT_TYPES()
 
     FUNCTION = "sample_two_stage"
     DESCRIPTION = (
